@@ -1,0 +1,256 @@
+diff --git a/hitsw/src/bhit_unpacker.cpp b/hitsw/src/bhit_unpacker.cpp
+--- a/hitsw/src/bhit_unpacker.cpp
++++ b/hitsw/src/bhit_unpacker.cpp
+@@ -270 +270 @@
+-        const int open_flags = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW;
++        const int open_flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW;
+@@ -272 +272 @@
+-        const int open_flags = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC;
++        const int open_flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
+diff --git a/hitsw/src/package_lifecycle.cpp b/hitsw/src/package_lifecycle.cpp
+--- a/hitsw/src/package_lifecycle.cpp
++++ b/hitsw/src/package_lifecycle.cpp
+@@ -31 +31 @@
+-    res = apply_verified_package_atomic(bhit_path, verified, options.allow_reinstall, "", res.error);
++    res = apply_verified_package_atomic(bhit_path, verified, options.verify_policy, options.allow_reinstall, "", res.error);
+@@ -124 +124 @@
+-    res = apply_verified_package_atomic(new_bhit_path, verified, true, snap_id, res.error);
++    res = apply_verified_package_atomic(new_bhit_path, verified, options.verify_policy, true, snap_id, res.error);
+@@ -199 +199 @@
+-    res = apply_verified_package_atomic(snap_bhit, verified, true, target_snap, res.error);
++    res = apply_verified_package_atomic(snap_bhit, verified, policy, true, target_snap, res.error);
+diff --git a/hitsw/src/package_manager.cpp b/hitsw/src/package_manager.cpp
+--- a/hitsw/src/package_manager.cpp
++++ b/hitsw/src/package_manager.cpp
+@@ -6,0 +7 @@
++#include <sys/stat.h>
+@@ -113,0 +115 @@
++    const crypto::VerifyPolicy& policy,
+@@ -146,0 +149,6 @@
++    if (::mkdir(stage_dir.c_str(), 0700) != 0) {
++        err_out = "Failed creating private package staging directory";
++        out.error = err_out;
++        return out;
++    }
++
+@@ -155 +163,10 @@
+-    auto unpacked = bhit::unpack_bhit_file(bhit_path, stage_dir, {});
++    // Use a private snapshot for both extraction and caching. The caller's
++    // archive path may have changed after the initial signature verification.
++    const auto staged_archive = stage_dir / ".package.bhit";
++    if (!copy_file_atomic(bhit_path, staged_archive,
++                          std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
++                          err_out)) {
++        out.error = err_out;
++        return out;
++    }
++    auto unpacked = bhit::unpack_bhit_file(staged_archive, stage_dir, policy);
+@@ -161,0 +179,7 @@
++    if (!crypto::constant_time_equals(unpacked.verification.trailer.package_sha256,
++                                      verified.trailer.package_sha256)) {
++        err_out = "Package changed after initial verification";
++        out.error = err_out;
++        return out;
++    }
++
+@@ -165,2 +189 @@
+-    if (bhit_path != cached_bhit &&
+-        !copy_file_atomic(bhit_path,
++    if (!copy_file_atomic(staged_archive,
+diff --git a/hitsw/tests/test_hitsw_bhit.cpp b/hitsw/tests/test_hitsw_bhit.cpp
+--- a/hitsw/tests/test_hitsw_bhit.cpp
++++ b/hitsw/tests/test_hitsw_bhit.cpp
+@@ -310,0 +311,10 @@
++    {
++        const fs::path hard_dest = sandbox_base / "hard_dest";
++        const fs::path outside_file = sandbox_base / "outside_file";
++        T_ASSERT(ctx, write_text(outside_file, "untouched"), "Create hardlink target");
++        fs::create_directories(hard_dest / "doc");
++        fs::create_hard_link(outside_file, hard_dest / "doc/README.md");
++        T_ASSERT(ctx, !hitsw::bhit::unpack_bhit_file(hw_bhit, hard_dest, verify_pol).ok, "Hardlink blocked");
++        T_ASSERT(ctx, read_text(outside_file) == "untouched", "Outside inode unchanged");
++    }
++
+diff --git a/include/hitsw/package_manager.hpp b/include/hitsw/package_manager.hpp
+--- a/include/hitsw/package_manager.hpp
++++ b/include/hitsw/package_manager.hpp
+@@ -162,0 +163 @@
++                                                     const crypto::VerifyPolicy& policy,
+diff --git a/net/src/http.cpp b/net/src/http.cpp
+--- a/net/src/http.cpp
++++ b/net/src/http.cpp
+@@ -21,0 +22,20 @@
++[[nodiscard]] bool valid_field_name(std::string_view key) noexcept {
++    return !key.empty() && std::all_of(key.begin(), key.end(), [](unsigned char c) {
++        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++               (c >= '0' && c <= '9') ||
++               std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos;
++    });
++}
++
++[[nodiscard]] bool valid_field_value(std::string_view value) noexcept {
++    return std::all_of(value.begin(), value.end(), [](unsigned char c) {
++        return c == '\t' || (c >= 0x20 && c != 0x7f);
++    });
++}
++
++[[nodiscard]] bool line_too_long(const IoBuffer& buf, std::size_t limit) {
++    const auto size = buf.readable_bytes();
++    // A fragmented CRLF may leave the terminating CR in the buffer.
++    return size > limit && (size - limit > 1 || buf.peek()[size - 1] != '\r');
++}
++
+@@ -170,6 +189,0 @@
+-    for (char c : key) {
+-        if (c <= 0x20 || c == 0x7F) {
+-            error_ = "Invalid character in header field name";
+-            return false;
+-        }
+-    }
+@@ -176,0 +191,4 @@
++    if (!valid_field_name(key) || !valid_field_value(val)) {
++        error_ = "Invalid HTTP header field";
++        return false;
++    }
+@@ -177,0 +196,7 @@
++    const CaseInsensitiveLess less;
++    const auto is = [&](std::string_view name) { return !less(key, name) && !less(name, key); };
++    if ((is("Content-Length") || is("Transfer-Encoding") || is("Host") ||
++         is("Authorization")) && hdrs.find(key) != hdrs.end()) {
++        error_ = "Duplicate HTTP framing or authentication header";
++        return false;
++    }
+@@ -184 +209 @@
+-    if (mode_ == Mode::Request && request_.version == "HTTP/1.1" && hdrs.find("Host") == hdrs.end()) {
++    if (mode_ == Mode::Request && request_.version == "HTTP/1.1" && (hdrs.find("Host") == hdrs.end() || hdrs.find("Host")->second.empty())) {
+@@ -204 +229 @@
+-        if (te_low.find("chunked") == std::string::npos) {
++        if (te_low != "chunked") {
+@@ -244 +269 @@
+-                    if (buf.readable_bytes() > limits_.max_header_line_bytes) {
++                    if (line_too_long(buf, limits_.max_header_line_bytes)) {
+@@ -268 +293 @@
+-                    if (buf.readable_bytes() > limits_.max_header_line_bytes) {
++                    if (line_too_long(buf, limits_.max_header_line_bytes)) {
+@@ -285,0 +311,5 @@
++                if (*crlf > limits_.max_header_line_bytes) {
++                    error_ = "Header line too long";
++                    state_ = State::Failed;
++                    return HttpParseResult::BadMessage;
++                }
+@@ -306 +336,7 @@
+-                if (!crlf.has_value()) return HttpParseResult::Incomplete;
++                if ((!crlf && line_too_long(buf, limits_.max_header_line_bytes)) ||
++                    (crlf && *crlf > limits_.max_header_line_bytes)) {
++                    error_ = "Chunk size line too long";
++                    state_ = State::Failed;
++                    return HttpParseResult::BadMessage;
++                }
++                if (!crlf) return HttpParseResult::Incomplete;
+@@ -319 +355 @@
+-                if (target_body.size() + chunk_len > limits_.max_body_bytes) {
++                if (chunk_len > limits_.max_body_bytes - target_body.size()) {
+@@ -348 +384,7 @@
+-                if (!crlf.has_value()) return HttpParseResult::Incomplete;
++                if ((!crlf && line_too_long(buf, limits_.max_header_line_bytes)) ||
++                    (crlf && *crlf > limits_.max_header_line_bytes)) {
++                    error_ = "Trailer line too long";
++                    state_ = State::Failed;
++                    return HttpParseResult::BadMessage;
++                }
++                if (!crlf) return HttpParseResult::Incomplete;
+@@ -354 +396,10 @@
+-                buf.consume(*crlf + 2);
++                const std::string line = buf.take_string(*crlf);
++                buf.consume(2);
++                const auto colon = line.find(':');
++                if (++header_count_ > limits_.max_header_count || colon == std::string::npos ||
++                    !valid_field_name(std::string_view(line).substr(0, colon)) ||
++                    !valid_field_value(std::string_view(line).substr(colon + 1))) {
++                    error_ = "Invalid or excessive HTTP trailers";
++                    state_ = State::Failed;
++                    return HttpParseResult::BadMessage;
++                }
+diff --git a/net/tests/test_protocols_unit.cpp b/net/tests/test_protocols_unit.cpp
+--- a/net/tests/test_protocols_unit.cpp
++++ b/net/tests/test_protocols_unit.cpp
+@@ -99,0 +100,33 @@
++HITMUX_TEST(HttpStreamParserSuite, FramingAndResourceLimits) {
++    const auto parse = [](const std::string& wire, HttpParserLimits limits = {}) {
++        HttpStreamParser parser(HttpStreamParser::Mode::Request, limits);
++        IoBuffer buf;
++        buf.append(wire);
++        return static_cast<int>(parser.feed(buf));
++    };
++    const auto bad = static_cast<int>(HttpParseResult::BadMessage);
++    const auto large = static_cast<int>(HttpParseResult::PayloadTooLarge);
++    const std::string prefix = "POST / HTTP/1.1\r\nHost: localhost\r\n";
++    HITMUX_EXPECT_EQ(parse(prefix + "Content-Length: 1\r\ncontent-length: 0\r\n\r\n"), bad);
++    HITMUX_EXPECT_EQ(parse(prefix + "HOST: other\r\n\r\n"), bad);
++    HITMUX_EXPECT_EQ(parse(prefix + "Transfer-Encoding: chunkedx\r\n\r\n"), bad);
++    HITMUX_EXPECT_EQ(parse(prefix + "Transfer-Encoding: gzip, chunked\r\n\r\n"), bad);
++    HITMUX_EXPECT_EQ(parse(prefix + "X(Bad: 1\r\n\r\n"), bad);
++    HITMUX_EXPECT_EQ(parse(prefix + "X-Bad: a\nb\r\n\r\n"), bad);
++    const HttpParserLimits limits{32, 4, 8};
++    HITMUX_EXPECT_EQ(parse(prefix + "X: " + std::string(40, 'a') + "\r\n\r\n", limits), bad);
++    const std::string chunked = prefix + "Transfer-Encoding: chunked\r\n\r\n";
++    HITMUX_EXPECT_EQ(parse(chunked + std::string(40, 'a'), limits), bad);
++    HITMUX_EXPECT_EQ(parse(chunked + std::string(40, 'a') + "\r\n", limits), bad);
++    HITMUX_EXPECT_EQ(parse(chunked + "0\r\nX: " + std::string(40, 'a') + "\r\n\r\n", limits), bad);
++    HITMUX_EXPECT_EQ(parse(chunked + "0\r\nA: x\r\nB: x\r\nC: x\r\n\r\n", limits), bad);
++    HITMUX_EXPECT_EQ(parse(chunked + "1\r\na\r\n" + std::string(sizeof(std::size_t) * 2, 'f') + "\r\n", limits), large);
++
++    HttpStreamParser fragmented(HttpStreamParser::Mode::Request, limits);
++    IoBuffer buf;
++    buf.append(prefix + "X: " + std::string(29, 'a') + "\r");
++    HITMUX_EXPECT_EQ(static_cast<int>(fragmented.feed(buf)), static_cast<int>(HttpParseResult::Incomplete));
++    buf.append("\n\r\n");
++    HITMUX_EXPECT_EQ(static_cast<int>(fragmented.feed(buf)), static_cast<int>(HttpParseResult::Complete));
++}
++
+diff --git a/scripts/verify_all.py b/scripts/verify_all.py
+--- a/scripts/verify_all.py
++++ b/scripts/verify_all.py
+@@ -196,0 +197,4 @@
++    headers = [p for d in (REPO_ROOT / "include", REPO_ROOT / "apps")
++               for p in d.rglob("*") if p.is_file() and p.suffix in {".h", ".hpp"}]
++    header_mtime = max((p.stat().st_mtime_ns for p in headers), default=0)
++
+@@ -200 +204 @@
+-        if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
++        if out.exists() and out.stat().st_mtime_ns >= max(src.stat().st_mtime_ns, header_mtime):
+@@ -258,0 +263,3 @@
++    header_mtime = max((p.stat().st_mtime_ns for p in (REPO_ROOT / "include").rglob("*")
++                        if p.is_file() and p.suffix in {".h", ".hpp"}), default=0)
++
+@@ -262 +269,3 @@
+-        if so_path.exists() and all(so_path.stat().st_mtime >= c.stat().st_mtime for c in cpp_files):
++        inputs = cpp_files + [p for p in d.rglob("*") if p.is_file() and p.suffix in {".h", ".hpp"}]
++        if so_path.exists() and so_path.stat().st_mtime_ns >= max(
++                [header_mtime, *(p.stat().st_mtime_ns for p in inputs)]):
+diff --git a/sdk/python/pyhitmux/bhit/safe_unpacker.py b/sdk/python/pyhitmux/bhit/safe_unpacker.py
+--- a/sdk/python/pyhitmux/bhit/safe_unpacker.py
++++ b/sdk/python/pyhitmux/bhit/safe_unpacker.py
+@@ -153 +153 @@
+-    open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
++    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+diff --git a/sdk/python/tests/test_bhit_cpp_interop.py b/sdk/python/tests/test_bhit_cpp_interop.py
+--- a/sdk/python/tests/test_bhit_cpp_interop.py
++++ b/sdk/python/tests/test_bhit_cpp_interop.py
+@@ -294,0 +295,16 @@
++    def test_unpack_rejects_existing_hardlink(self) -> None:
++        mf = BhitManifest(name="hardlink-pkg", version=SemVer(1, 0, 0))
++        packer = BhitPacker(mf)
++        packer.add_memory_file("data/safe.txt", b"replacement")
++        archive, _, _ = packer.encode_to_bytes()
++        valid_file = self.scratch_dir / "hardlink.bhit"
++        valid_file.write_bytes(archive)
++        outside = self.scratch_dir / "outside.txt"
++        outside.write_bytes(b"untouched")
++        dest_root = self.make_subdir("hardlink_jail")
++        (dest_root / "data").mkdir()
++        os.link(outside, dest_root / "data" / "safe.txt")
++        with self.assertRaises(BhitSecurityError):
++            unpack_bhit_file(valid_file, dest_root)
++        self.assertEqual(outside.read_bytes(), b"untouched")
++
